@@ -1,8 +1,14 @@
-# Editable build settings. Uncomment or add assignments below.
-# Standard options: CC, CPPFLAGS, CFLAGS, LDFLAGS, LDLIBS.
-# Use += to extend defaults, or = to replace them.
-# CFLAGS += -O2
-# CPPFLAGS += -DMY_OPTION=1
-# LDFLAGS += -L/path/to/libraries
-# LDLIBS += -lmy_library
-# Command-line assignments take precedence, e.g. make CFLAGS="-O2 -Wall".
+# Optimize the complete solver; preserve the stencil expression without fast-math.
+CFLAGS += -O3 -ffp-contract=fast
+
+# Link-time optimization uses the same mpicc compiler for compile and link steps.
+# Disable with make HEAT_LTO=0 if the toolchain lacks an LTO linker plugin.
+HEAT_LTO ?= 1
+ifeq ($(HEAT_LTO),1)
+CFLAGS += -flto
+endif
+
+# Optional locality/communication tuning through CPPFLAGS, for example:
+# CPPFLAGS += -DHEAT_HALO_STEPS=64
+# CPPFLAGS += -DHEAT_SERIAL_POINTS=1024 -DHEAT_MIN_POINTS_PER_RANK=512
+# Command-line CFLAGS/CPPFLAGS retain the Makefile's normal precedence.
