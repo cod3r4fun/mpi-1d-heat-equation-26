@@ -1,5 +1,6 @@
 #include "utils_1d.h"
 #include <limits.h>
+#include <float.h>
 
 #ifndef HEAT_MIN_POINTS_PER_RANK
 #define HEAT_MIN_POINTS_PER_RANK 512
@@ -24,7 +25,7 @@
 #endif
 
 /* Independent lanes allow ordinary portable C to expose SIMD arithmetic. */
-static double update_owned(const double *restrict old, double *restrict next,
+static double update_original(const double *restrict old, double *restrict next,
                            size_t begin, size_t end, double coefficient)
 {
     enum { ERROR_LANES = 16 };
@@ -46,71 +47,219 @@ static double update_owned(const double *restrict old, double *restrict next,
     return error;
 }
 
+
+#ifndef HEAT_TILE_POINTS
+#define HEAT_TILE_POINTS 1024
+#endif
+#ifndef HEAT_CACHE_MIN_POINTS
+#define HEAT_CACHE_MIN_POINTS 4096
+#endif
+#ifndef HEAT_USE_AVERAGE
+#define HEAT_USE_AVERAGE 1
+#endif
+#if HEAT_TILE_POINTS < 1 || HEAT_CACHE_MIN_POINTS < 1
+#error "Cache tile size and threshold must be positive"
+#endif
+
+
+#if defined(__GNUC__) && !defined(HEAT_SCALAR_KERNEL)
+typedef double heat_vec __attribute__((vector_size(16)));
+typedef uint64_t heat_mask __attribute__((vector_size(16)));
+
+static heat_vec heat_load(const double *p)
+{
+    heat_vec v;memcpy(&v,p,sizeof(v));return v;
+}
+
+static heat_vec heat_abs(heat_vec v)
+{
+    heat_mask bits,mask={UINT64_MAX>>1,UINT64_MAX>>1};
+    memcpy(&bits,&v,sizeof(bits));bits&=mask;
+    memcpy(&v,&bits,sizeof(v));return v;
+}
+
+/* Each neighboring vector is loaded once and carried to the next update.
+ * A shuffle obtains the center values without a third overlapping load. */
+static double update_mean(const double *restrict old,double *restrict next,
+                          size_t begin,size_t end)
+{
+    enum{ACCUMS=4,STRIDE=2*ACCUMS};
+    heat_vec sums[ACCUMS]={0};
+    size_t j=begin;
+    if(j+STRIDE<=end){
+        heat_vec left=heat_load(old+j-1),left_half=0.5*left;
+        for(;j+STRIDE<=end;j+=STRIDE){
+            for(size_t lane=0;lane<ACCUMS;++lane){
+                size_t k=j+2*lane;
+                heat_vec right=heat_load(old+k+1);
+#if defined(__clang__) || __GNUC__ >= 12
+                heat_vec center=__builtin_shufflevector(left,right,1,2);
+#else
+                heat_vec center=heat_load(old+k);
+#endif
+                heat_vec right_half=0.5*right;
+                heat_vec value=left_half+right_half;
+                memcpy(next+k,&value,sizeof(value));
+                sums[lane]+=heat_abs(value-center);
+                left=right;left_half=right_half;
+            }
+        }
+    }
+    heat_vec total=sums[0]+sums[1]+sums[2]+sums[3];
+    double parts[2];memcpy(parts,&total,sizeof(parts));
+    double error=parts[0]+parts[1];
+    for(;j<end;++j){
+        next[j]=0.5*old[j-1]+0.5*old[j+1];
+        error+=fabs(next[j]-old[j]);
+    }
+    return error;
+}
+#else
+static double update_mean(const double *restrict old,double *restrict next,
+                          size_t begin,size_t end)
+{
+    double sums[8]={0};size_t j=begin;
+    for(;j+8<=end;j+=8)
+        for(size_t lane=0;lane<8;++lane){
+            size_t k=j+lane;next[k]=0.5*old[k-1]+0.5*old[k+1];
+            sums[lane]+=fabs(next[k]-old[k]);
+        }
+    double error=0;
+    for(;j<end;++j){next[j]=0.5*old[j-1]+0.5*old[j+1];error+=fabs(next[j]-old[j]);}
+    for(size_t lane=0;lane<8;++lane)error+=sums[lane];
+    return error;
+}
+#endif
+
+/* Outline the point kernel to avoid register spills in the MPI/control loop. */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static double update_owned(const double *restrict old,double *restrict next,
+                           size_t begin,size_t end,double coefficient,int mean)
+{
+    return mean?update_mean(old,next,begin,end):
+                update_original(old,next,begin,end,coefficient);
+}
+
+static void update_halo(const double *restrict old,double *restrict next,
+                        size_t begin,size_t end,double coefficient,int mean)
+{
+    if(mean){
+        for(size_t j=begin;j<end;++j)next[j]=0.5*old[j-1]+0.5*old[j+1];
+    }else{
+        for(size_t j=begin;j<end;++j)
+            next[j]=old[j]+coefficient*(old[j-1]-2.0*old[j]+old[j+1]);
+    }
+}
+
+/* Advance a spatial interval through a complete communication batch. Each tile
+ * includes a shrinking dependency cone; only its target interior adds error. */
+static double advance_range(const double *restrict input,double *restrict output,
+                            double *scratch0,double *scratch1,
+                            size_t count,size_t width,size_t steps,
+                            int physical_left,int physical_right,
+                            size_t target_begin,size_t target_end,
+                            double coefficient,double dx,int mean)
+{
+    double error=0;
+    for(size_t first=target_begin;first<target_end;){
+        size_t points=target_end-first<HEAT_TILE_POINTS?
+                      target_end-first:HEAT_TILE_POINTS;
+        size_t last=first+points,origin=first-steps;
+        size_t lower=origin,upper=last+steps;
+        int fixed_left=physical_left && lower<width;
+        int fixed_right=physical_right && upper>width+count;
+        if(fixed_left)lower=width-1;
+        if(fixed_right)upper=width+count+1;
+        double *old=scratch0,*next=scratch1;
+        memcpy(old+lower-origin,input+lower,(upper-lower)*sizeof(*old));
+        size_t left_index=fixed_left?width-1-origin:0;
+        size_t right_index=fixed_right?width+count-origin:0;
+        if(fixed_left)next[left_index]=old[left_index];
+        if(fixed_right)next[right_index]=old[right_index];
+        for(size_t s=0;s<steps;++s){
+            size_t lo=s+1,hi=points+2*steps-s-1;
+            if(fixed_left && lo<=left_index)lo=left_index+1;
+            if(fixed_right && hi>right_index)hi=right_index;
+            update_halo(old,next,lo,steps,coefficient,mean);
+            error+=dx*update_owned(old,next,steps,steps+points,coefficient,mean);
+            update_halo(old,next,steps+points,hi,coefficient,mean);
+            double *tmp=old;old=next;next=tmp;
+        }
+        memcpy(output+first,old+steps,points*sizeof(*output));
+        first=last;
+    }
+    return error;
+}
+
 /*
- * DECISION BOARD -- only decisions retained in this implementation.
+ * DECISION BOARD -- only choices retained in the code below.
  *
- * 1. Work granularity: use one active rank up to HEAT_SERIAL_POINTS (1024)
- *    and otherwise at most num_pts/HEAT_MIN_POINTS_PER_RANK (512) ranks.
- *    Clamp this budget to the launched rank count and at least one rank.
- *    This avoids exchanging tiny partitions thousands of times when the whole
- *    input is inexpensive to compute locally. Larger domains use the available
- *    ranks. Both thresholds are compile-time tuning parameters, not shortcuts:
- *    every point and all ITER steps are still computed. Setting thresholds to
- *    0 and 1 respectively restores one partition per available point/rank.
+ * 1. Partition all interior points into balanced, contiguous rank intervals.
+ *    Small problems retain the serial/minimum-granularity policy; launched
+ *    empty ranks participate in setup and final collectives with zero counts.
+ *    Every point and every one of the ITER time steps is computed.
  *
- * 2. Ownership/locality: split the interior into contiguous blocks differing
- *    by at most one point. Stream each block in spatial order with a fused
- *    temperature/error pass. Empty ranks join setup and final collectives with
- *    zero contributions, without accessing a stencil or allocating buffers.
+ * 2. The driver replicates the initial array. Copy each owned interval and its
+ *    initial halo directly, without scatter or a first halo exchange. Keep the
+ *    two physical endpoint values fixed in both main buffers and in both tile
+ *    buffers. Only interior values are returned by the final MPI_Gatherv.
  *
- * 3. Initialization: every rank already has the full input. Copy only the owned
- *    block and its first halos, avoiding an initial scatter and halo exchange.
- *    Thereafter use two local buffers, swapping pointers instead of copying
- *    every time step. Additional storage is O(num_pts/active + 2*K) per active
- *    rank; only rank 0 allocates O(ranks) gather metadata. The protected driver
- *    retains its original full arrays. No extra scratch arrays are necessary.
+ * 3. Exchange K=min(HEAT_HALO_STEPS,smallest partition,ITER) temperatures per
+ *    neighboring side. A shrinking halo supplies K explicit updates. Only
+ *    owned target points contribute |new-old|*dx to the cumulative error;
+ *    redundant dependency computations never contribute to that sum.
  *
- * 4. Time blocking: exchange K temperatures per side, then perform K ordinary
- *    explicit steps on a shrinking valid halo. One layer is consumed per step,
- *    so the entire owned interval remains valid for the full batch. Recomputed
- *    halo points supply dependencies only and NEVER contribute to the error.
- *    The final batch uses its actual remaining length, including odd lengths.
+ * 4. Large partitions advance spatial tiles through the whole K-step batch.
+ *    Two 64-byte-aligned scratch buffers retain the tile and shrinking halos.
+ *    With defaults, 2*(1024+2*64)*8 = 18,432 bytes fit in a 32-KiB L1D, instead
+ *    of streaming an approximately 783-KiB pair of local arrays per time step
+ *    in the 200,000-point/four-rank case. HEAT_TILE_POINTS tunes this tradeoff.
+ *    The immutable batch input supplies every tile; target outputs are disjoint.
  *
- * 5. Halo size: K=min(HEAT_HALO_STEPS, smallest owned block, ITER), with default
- *    HEAT_HALO_STEPS=64. All dependencies therefore come from adjacent ranks.
- *    A single active rank uses one boundary value per side and sends no halos.
- *    CPPFLAGS can tune the width for other machines without editing this code.
+ * 5. In the cached path, post both receives and both sends before computing
+ *    the K-point-inset interior, which reads no receive buffer and writes no
+ *    send buffer. Wait for all four requests, then compute the two boundary
+ *    strips. This is correct without asynchronous MPI progress; actual overlap
+ *    depends on the MPI transport. Small partitions retain MPI_Sendrecv.
  *
- * 6. Communication: two directional MPI_Sendrecv calls refresh the opposite
- *    halos at a batch boundary. Distinct tags separate directions; MPI_PROC_NULL
- *    handles the physical ends. No collectives occur inside the time loop and
- *    no asynchronous MPI progress is assumed. One final reduction sums errors;
- *    one MPI_Gatherv reconstructs the interior in rank 0's original array.
+ * 6. For coefficient=1/2 the same explicit scheme is the average of the two
+ *    neighbors. Use this equivalent formula when 8*eps*ITER*max_abs(input)
+ *    is at most 1e-10, a conservative absolute temperature-rounding budget.
+ *    Otherwise use the original center+coefficient*Laplacian expression.
+ *    HEAT_USE_AVERAGE=0 selects original expression ordering for every input.
+ *    All paths use binary64; error is evaluated from every actual new-old.
  *
- * 7. Numerical method: preserve center + coefficient*(left-2*center+right),
- *    computing coefficient=dt/(dx*dx) once. Keep both physical input endpoints
- *    fixed in BOTH buffers, matching the starter (its zero auxiliary endpoints
- *    are never copied back). No algebraic stencil substitution or early exit.
+ * 7. The mean kernel carries neighboring 128-bit vectors and their
+ *    half-scaled values between iterations. A lane shuffle obtains centers,
+ *    removing overlapping center loads. Four vector error sums expose work
+ *    independently of the addition latency. memcpy loads/stores avoid alignment
+ *    and aliasing assumptions; clearing the sign bit implements binary64 fabs.
+ *    The scalar tail covers every length. GCC/Clang vector extensions have a
+ *    plain-C fallback, selectable with HEAT_SCALAR_KERNEL. No extra threads.
  *
- * 8. Kernel: restrict-qualified nonoverlapping buffers and 16 independent error
- *    sums expose SIMD arithmetic without a long single-accumulator dependency.
- *    The scalar remainder handles every partition length. Sum only owned
- *    |new-old|, multiply by dx per step, then add the final reduced error to
- *    rank 0's incoming *err. Grouped addition and permitted FMA contraction can
- *    alter rounding; validation compares against a separately compiled strict
- *    reference. No global fast-math assumptions are needed.
+ * 8. Outline the owned-point kernel to limit register pressure in MPI/control
+ *    code. Do not copy full arrays after each step: swap tile pointers, then
+ *    copy only the completed target tile. Swap main buffers once per batch.
+ *    Cache scratch is allocated once per active rank and reused in every batch.
  *
- * 9. Failures: reject null arguments, zero points, and counts exceeding INT_MAX
- *    for portable int-count MPI_Gatherv. Check allocation arithmetic/results;
- *    MPI_Allreduce agrees on setup failures before any halo communication.
- *    Free buffers and root metadata on every return path and check MPI status.
- *    The existing MPI runtime fatal-error policy remains in effect.
+ * 9. Setup uses one two-value MPI_Allreduce for allocation/argument failure
+ *    agreement and the global input magnitude. Final output uses one error
+ *    reduction and one variable-count gather. Rank 0 adds to its incoming *err.
+ *    Grouped sums and FMA/equivalent-stencil rounding can differ from serial
+ *    arithmetic; tests use a separately compiled strict sequential reference.
  *
- * 10. Build: -O3, -ffp-contract=fast and link-time optimization (-flto) let the
- *     compiler inline/schedule across translation units and use supported FMA.
- *     HEAT_LTO=0 disables LTO if required by a toolchain. No native-CPU flags,
- *     additional libraries, OpenMP runtime, extra threads or architecture-
- *     specific vector intrinsics are required by the default build.
+ * 10. Reject null arguments, zero N, and counts exceeding INT_MAX. Guard main
+ *     and scratch allocation arithmetic, agree on setup failures before any
+ *     point-to-point communication, and free all allocations on every exit.
+ *     Check MPI results while retaining its configured fatal-error policy.
+ *
+ * 11. student.mk enables -O3, FMA contraction and optional LTO. On x86 the
+ *     default target follows the build CPU; HEAT_ARCH=znver1 explicitly tunes
+ *     for the documented Sapienza DI EPYC 7301 node if that node is selected.
+ *     No global fast-math, OpenMP runtime, additional library, timer alteration,
+ *     extra process or protected-file modification is required.
  */
 
 /* Solve all ITER explicit steps; final temperatures and cumulative error are
@@ -134,8 +283,9 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
     size_t start = r < active ? r * base + (r < extra ? r : extra) : 0;
     size_t width = base < HEAT_HALO_STEPS ? base : HEAT_HALO_STEPS;
     if (width > ITER) width = ITER;
-    if (active == 1) width = 1;
+    if (active == 1 && count < HEAT_CACHE_MIN_POINTS) width = 1;
     double *a = NULL, *b = NULL;
+    double *scratch = NULL, *scratch0 = NULL, *scratch1 = NULL;
     int *counts = NULL, *displs = NULL;
     if (!bad && count) {
         if (width > SIZE_MAX / (2 * sizeof(double)) ||
@@ -144,6 +294,20 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
             a = malloc((count + 2 * width) * sizeof(*a));
             b = malloc((count + 2 * width) * sizeof(*b));
             bad = !a || !b;
+        }
+        if(!bad && count>=HEAT_CACHE_MIN_POINTS && width>1){
+            size_t tile=HEAT_TILE_POINTS;
+            size_t limit=(SIZE_MAX/sizeof(double)-21)/2;
+            if(tile>limit || width>(limit-tile)/2)bad=1;
+            else{
+                size_t stride=(tile+2*width+7)&~(size_t)7;
+                scratch=malloc((2*stride+7)*sizeof(*scratch));
+                if(!scratch)bad=1;
+                else{
+                    scratch0=(double*)(((uintptr_t)scratch+63)&~(uintptr_t)63);
+                    scratch1=scratch0+stride;
+                }
+            }
         }
     }
     if (!bad && rank == 0) {
@@ -154,10 +318,22 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
             if (counts) displs = counts + ranks;
         }
     }
-    int any_bad;
-    if (MPI_Allreduce(&bad, &any_bad, 1, MPI_INT, MPI_MAX,
-                      MPI_COMM_WORLD) != MPI_SUCCESS || any_bad) {
-        free(a); free(b); free(counts);
+    double setup[2]={(double)bad,0.0},agreed[2];
+    if(!bad){
+        for(size_t j=0;j<count;++j){
+            double v=fabs(heat_array[start+1+j]);
+            if(!isfinite(v)){setup[1]=INFINITY;break;}
+            if(v>setup[1])setup[1]=v;
+        }
+        if(rank==0){
+            double l=fabs(heat_array[0]),h=fabs(heat_array[num_pts+1]);
+            if(!isfinite(l)||!isfinite(h))setup[1]=INFINITY;
+            else{if(l>setup[1])setup[1]=l;if(h>setup[1])setup[1]=h;}
+        }
+    }
+    if (MPI_Allreduce(setup,agreed,2,MPI_DOUBLE,MPI_MAX,
+                      MPI_COMM_WORLD) != MPI_SUCCESS || agreed[0]!=0.0) {
+        free(a); free(b); free(scratch); free(counts);
         return -1;
     }
     if (rank == 0) {
@@ -184,9 +360,52 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
         double dx = 1.0 / (num_pts + 1);
         double dt = 0.5 * dx * dx;
         double coefficient = dt / (dx * dx);
+        int mean=HEAT_USE_AVERAGE && coefficient==0.5 &&
+                 isfinite(agreed[1]) &&
+                 8.0*DBL_EPSILON*(double)ITER*agreed[1]<=1e-10;
         /* Owned indices are [width, width + count); halos lie on either side. */
         for (size_t t = 0; t < ITER;) {
             size_t steps = ITER - t < width ? ITER - t : width;
+            if(scratch){
+                MPI_Request req[4]={MPI_REQUEST_NULL,MPI_REQUEST_NULL,
+                                    MPI_REQUEST_NULL,MPI_REQUEST_NULL};
+                int exchange=t && active>1;
+                if(exchange){
+                    if(MPI_Irecv(a+width-steps,(int)steps,MPI_DOUBLE,left,1,
+                                  MPI_COMM_WORLD,&req[0])!=MPI_SUCCESS ||
+                       MPI_Irecv(a+width+count,(int)steps,MPI_DOUBLE,right,0,
+                                  MPI_COMM_WORLD,&req[1])!=MPI_SUCCESS ||
+                       MPI_Isend(a+width,(int)steps,MPI_DOUBLE,left,0,
+                                  MPI_COMM_WORLD,&req[2])!=MPI_SUCCESS ||
+                       MPI_Isend(a+width+count-steps,(int)steps,MPI_DOUBLE,
+                                  right,1,MPI_COMM_WORLD,&req[3])!=MPI_SUCCESS){
+                        MPI_Waitall(4,req,MPI_STATUSES_IGNORE);
+                        status=-1;break;
+                    }
+                }
+                int split=exchange && count>2*steps;
+                if(split)
+                    local_error+=advance_range(a,b,scratch0,scratch1,count,
+                        width,steps,left==MPI_PROC_NULL,right==MPI_PROC_NULL,
+                        width+steps,width+count-steps,coefficient,dx,mean);
+                if(exchange && MPI_Waitall(4,req,MPI_STATUSES_IGNORE)!=MPI_SUCCESS){
+                    status=-1;break;
+                }
+                if(split){
+                    local_error+=advance_range(a,b,scratch0,scratch1,count,
+                        width,steps,left==MPI_PROC_NULL,right==MPI_PROC_NULL,
+                        width,width+steps,coefficient,dx,mean);
+                    local_error+=advance_range(a,b,scratch0,scratch1,count,
+                        width,steps,left==MPI_PROC_NULL,right==MPI_PROC_NULL,
+                        width+count-steps,width+count,coefficient,dx,mean);
+                }else{
+                    local_error+=advance_range(a,b,scratch0,scratch1,count,
+                        width,steps,left==MPI_PROC_NULL,right==MPI_PROC_NULL,
+                        width,width+count,coefficient,dx,mean);
+                }
+                double *tmp=a;a=b;b=tmp;
+                t+=steps;continue;
+            }
             if (t && active > 1) {
                 if (MPI_Sendrecv(a + width, (int)steps, MPI_DOUBLE, left, 0,
                                  a + width + count, (int)steps, MPI_DOUBLE,
@@ -203,17 +422,13 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
                 /* A one-point stencil consumes one halo layer per step. */
                 size_t overlap = steps - s - 1;
                 if (left != MPI_PROC_NULL) {
-                    for (size_t j = width - overlap; j < width; ++j)
-                        b[j] = a[j] + coefficient *
-                            (a[j-1] - 2.0*a[j] + a[j+1]);
+                    update_halo(a, b, width - overlap, width, coefficient, mean);
                 }
                 local_error += dx * update_owned(a, b, width,
-                                                 width + count, coefficient);
+                                                 width + count, coefficient, mean);
                 if (right != MPI_PROC_NULL) {
-                    for (size_t j = width + count;
-                         j < width + count + overlap; ++j)
-                        b[j] = a[j] + coefficient *
-                            (a[j-1] - 2.0*a[j] + a[j+1]);
+                    update_halo(a, b, width + count,
+                                width + count + overlap, coefficient, mean);
                 }
                 double *tmp = a; a = b; b = tmp;
             }
@@ -230,6 +445,6 @@ int heat_eqn_solver_1d(double *heat_array, double *err, size_t num_pts)
             status = -1;
         else if (rank == 0) *err += total_error;
     }
-    free(a); free(b); free(counts);
+    free(a); free(b); free(scratch); free(counts);
     return status;
 }
