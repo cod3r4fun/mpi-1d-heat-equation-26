@@ -150,7 +150,7 @@ int heat_eqn_solver_1d(double *input, double *err, size_t n) {
         }
         double *swap = current;
         current = next;
-        next = swap;
+        next = swap; 
         time += chunk;
     }
     for (int p = 0; p < ranks; ++p) counts[p] = p < active ? base + (p < extra) : 0;
