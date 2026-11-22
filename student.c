@@ -1,133 +1,359 @@
-/* DECISION BOARD — decisions present in this implementation.
- * Every update uses u_next[j] = 0.5 * (u[j-1] + u[j+1]); no two-step formula remains.
- * All 20000 steps run; cumulative error includes every owned point at every step.
- * Exact reflection or sign-reflection is checked at runtime for bounded large inputs.
- * These invariants need only half the domain; other inputs use the full domain.
- * Original grid spacing is retained; rank 0 reconstructs every mirrored point.
- * Signed reflection supplies the central ghost; odd antisymmetry fixes the center at zero.
- * The unique middle point of odd symmetry contributes half weight before error doubling.
- * Incoming error is added once, after reduction.
- * Contiguous ownership and the replicated first halo avoid initial scattering.
- * Communication batches never become shorter when the domain is halved.
- * Cache chunks use 128 steps on ARM and 64 on x86; x86 tiles hold 1024 points.
- * ARM tiles hold 5120 points, or 6400 for reflected domains.
- * Four SIMD accumulators retain independent chains; horizontal sums occur per cache advance.
- * Supported chunks contain an even number of steps; scratch[0] holds the final tile.
- * Receives precede sends; independent interior tiles overlap MPI communication.
- * One allocation holds buffers, tiles and metadata; allocation failures are agreed globally.
- */
 #include "utils_1d.h"
 #include <limits.h>
-enum { CACHE = HEAT_CACHE, TILE = HEAT_TILE, BYTES = HEAT_VECTOR_BYTES, BATCH = 256, LANES = BYTES / 8 };
-typedef double Vec __attribute__((vector_size(BYTES)));
-typedef uint64_t Bits __attribute__((vector_size(BYTES), aligned(1), may_alias));
-static long min(long a, long b) { return a < b ? a : b; }
-static long max(long a, long b) { return a > b ? a : b; }
-static Vec load(const double *p) { return (Vec)*(const Bits *)p; }
-static Vec absolute(Vec v) { return (Vec)((Bits)v & (~(Bits){0} >> 1)); }
 
-static double point(const double *a, long j) { return 0.5 * (a[j - 1] + a[j + 1]); }
+/* Dimensioni scelte in student.mk; gli intervalli sono espressi in punti o passi. */
+enum {
+    CACHE_STEPS = HEAT_CACHE,
+    TILE_POINTS = HEAT_TILE,
+    VECTOR_BYTES = HEAT_VECTOR_BYTES,
+    EXCHANGE_INTERVAL = 256,
+    VECTOR_LANES = VECTOR_BYTES / 8
+};
 
-static Vec update_owned(const double *restrict a, double *restrict b, long lo, long hi) {
-    Vec sums[4] = {0};
-    long j = lo;
-    for (; j + 4 * LANES <= hi; j += 4 * LANES) {
+/* Ogni vettore contiene 2 double su ARM o 8 double con AVX-512. */
+typedef double TemperatureVector __attribute__((vector_size(VECTOR_BYTES)));
+
+/* Accesso agli stessi bit, anche da indirizzi non allineati, senza vincoli di aliasing. */
+typedef uint64_t VectorBits
+    __attribute__((vector_size(VECTOR_BYTES), aligned(1), may_alias));
+
+static long min_long(long a, long b) {
+    return a < b ? a : b;
+}
+
+static long max_long(long a, long b) {
+    return a > b ? a : b;
+}
+
+static TemperatureVector load_vector(const double *p) {
+    return (TemperatureVector) *(const VectorBits *)p;
+}
+
+/* Il valore assoluto si ottiene azzerando il bit di segno di ogni double. */
+static TemperatureVector absolute_vector(TemperatureVector v) {
+    return (TemperatureVector)((VectorBits)v & (~(VectorBits){0} >> 1));
+}
+
+/* Formula a un solo passo, usata anche per i punti fuori dai gruppi SIMD completi. */
+static double update_point(const double *previous, long point_index) {
+    return 0.5 * (previous[point_index - 1] + previous[point_index + 1]);
+}
+
+/* Aggiorna [range_begin, range_end) e somma |nuovo - precedente| per corsia SIMD. */
+static TemperatureVector update_owned_points(const double *restrict previous,
+    double *restrict updated,
+    long range_begin,
+    long range_end) {
+    /* Quattro accumulatori separati riducono le dipendenze tra istruzioni. */
+    TemperatureVector sums[4] = {0};
+    long point_index = range_begin;
+    for (; point_index + 4 * VECTOR_LANES <= range_end;
+        point_index += 4 * VECTOR_LANES) {
 #pragma GCC unroll 4
         for (int k = 0; k < 4; ++k) {
-            long i = j + k * LANES;
-            Vec value = 0.5 * (load(a + i - 1) + load(a + i + 1));
-            sums[k] += absolute(value - load(a + i));
-            memcpy(b + i, &value, sizeof(value));
+            long i = point_index + k * VECTOR_LANES;
+            TemperatureVector value =
+                0.5 * (load_vector(previous + i - 1) + load_vector(previous + i + 1));
+            sums[k] += absolute_vector(value - load_vector(previous + i));
+            memcpy(updated + i, &value, sizeof(value));
         }
     }
-    for (; j < hi; ++j) {
-        b[j] = point(a, j);
-        sums[0][0] += fabs(b[j] - a[j]);
+
+    /* Coda scalare: restano meno di quattro vettori completi. */
+    for (; point_index < range_end; ++point_index) {
+        updated[point_index] = update_point(previous, point_index);
+        sums[0][0] += fabs(updated[point_index] - previous[point_index]);
     }
     return sums[0] + sums[1] + sums[2] + sums[3];
 }
 
-static double advance_tiles(double *input, double *output, double *scratch, double *scratch2, long lo, long hi, long count, int steps, int left, int right, int reflection, MPI_Request *pending, int *mpi_error) {
-    Vec error = {0};
-    for (long first = lo, tile = 0; first < hi; ++tile) {
-        long width = min(reflection && BYTES == 16 ? 5 * TILE / 4 : TILE, hi - first), origin = first - steps;
-        long lower = max(first - steps, left ? first - steps : -1) - origin, upper = min(first + width + steps, right ? first + width + steps : count + 1) - origin;
-        double *buffers[2] = {scratch, scratch2};
-        memcpy(buffers[0] + lower, input + (origin + lower), (size_t)(upper - lower) * sizeof(double));
-        buffers[1][lower] = buffers[0][lower];
-        buffers[1][upper - 1] = buffers[0][upper - 1];
-        long start = min(max(first, 0), first + width) - origin, stop = max(min(first + width, count), first) - origin;
-        for (int time = 1; time <= steps; ++time) {
-            double *a = buffers[1 ^ (time & 1)], *b = buffers[time & 1];
-            long begin = max(time, lower + !left), end = min(width + 2 * steps - time, upper - !right);
-            if (reflection && !right && origin + upper == count + 1 && end == upper - 1) a[upper - 1] = (reflection > 0 ? 1 : -1) * a[upper - abs(reflection)];
-            for (int j = begin; j < start; ++j) b[j] = point(a, j);
-            error += update_owned(a, b, start, stop);
-            for (int j = stop; j < end; ++j) b[j] = point(a, j);
-            if (reflection == 3 && !right && stop == upper - 1) error -= 0.5 * update_owned(a, b, upper - 2, upper - 1);
+/* Ogni tile avanza di "steps" passi usando due buffer alternati.
+ * I punti di halo forniscono le dipendenze temporali, ma non contribuiscono all'errore.
+ */
+static double advance_tiles(double *input,
+    double *output,
+    double *tile_buffer_0,
+    double *tile_buffer_1,
+    long range_begin,
+    long range_end,
+    long local_count,
+    int steps,
+    int has_left_neighbor,
+    int has_right_neighbor,
+    int reflection_mode,
+    MPI_Request *requests,
+    int *mpi_status) {
+    TemperatureVector local_error = {0};
+    for (long tile_first = range_begin, tile_index = 0; tile_first < range_end;
+        ++tile_index) {
+        /* tile_origin traduce gli indici locali del processo negli indici del tile. */
+        long tile_width = min_long(
+            reflection_mode && VECTOR_BYTES == 16 ? 5 * TILE_POINTS / 4 : TILE_POINTS,
+            range_end - tile_first);
+        long tile_origin = tile_first - steps;
+        long tile_begin =
+            max_long(tile_first - steps, has_left_neighbor ? tile_first - steps : -1) -
+            tile_origin;
+        long tile_end = min_long(tile_first + tile_width + steps,
+                            has_right_neighbor ? tile_first + tile_width + steps
+                                               : local_count + 1) -
+            tile_origin;
+        double *buffers[2] = {tile_buffer_0, tile_buffer_1};
+
+        /* Copia il tile e gli halo disponibili; conserva gli estremi nei due buffer. */
+        memcpy(buffers[0] + tile_begin, input + (tile_origin + tile_begin),
+            (size_t)(tile_end - tile_begin) * sizeof(double));
+        buffers[1][tile_begin] = buffers[0][tile_begin];
+        buffers[1][tile_end - 1] = buffers[0][tile_end - 1];
+
+        /* Solo questa intersezione appartiene al processo e contribuisce all'errore. */
+        long owned_begin =
+            min_long(max_long(tile_first, 0), tile_first + tile_width) - tile_origin;
+        long owned_end =
+            max_long(min_long(tile_first + tile_width, local_count), tile_first) -
+            tile_origin;
+        for (int elapsed_steps = 1; elapsed_steps <= steps; ++elapsed_steps) {
+            double *previous = buffers[1 ^ (elapsed_steps & 1)];
+            double *updated = buffers[elapsed_steps & 1];
+
+            /* L'intervallo valido si restringe mentre si consumano i dati di halo. */
+            long valid_begin = max_long(elapsed_steps, tile_begin + !has_left_neighbor);
+            long valid_end = min_long(
+                tile_width + 2 * steps - elapsed_steps, tile_end - !has_right_neighbor);
+
+            /* Ricostruisci il vicino speculare solo al vero bordo del dominio ridotto. */
+            if (reflection_mode && !has_right_neighbor &&
+                tile_origin + tile_end == local_count + 1 &&
+                valid_end == tile_end - 1) {
+                previous[tile_end - 1] = (reflection_mode > 0 ? 1 : -1) *
+                    previous[tile_end - abs(reflection_mode)];
+            }
+            for (int point_index = valid_begin; point_index < owned_begin;
+                ++point_index) {
+                updated[point_index] = update_point(previous, point_index);
+            }
+            local_error +=
+                update_owned_points(previous, updated, owned_begin, owned_end);
+            for (int point_index = owned_end; point_index < valid_end; ++point_index) {
+                updated[point_index] = update_point(previous, point_index);
+            }
+
+            /* Centro unico di una simmetria dispari: peso 1/2 prima del raddoppio finale. */
+            if (reflection_mode == 3 && !has_right_neighbor &&
+                owned_end == tile_end - 1) {
+                local_error -= 0.5 *
+                    update_owned_points(previous, updated, tile_end - 2, tile_end - 1);
+            }
         }
-        memcpy(output + first, buffers[0] + steps, (size_t)width * sizeof(double));
-        first += width;
-        if (pending && tile % 8 == 7) {
+
+        /* I chunk previsti contengono un numero pari di passi: il risultato è in buffers[0]. */
+        memcpy(output + tile_first, buffers[0] + steps,
+            (size_t)tile_width * sizeof(double));
+        tile_first += tile_width;
+
+        /* Favorisci l'avanzamento MPI mentre vengono calcolati i tile indipendenti. */
+        if (requests && tile_index % 8 == 7) {
             int complete = 0;
-            *mpi_error |= MPI_Testall(4, pending, &complete, MPI_STATUSES_IGNORE);
-            if (complete) pending = NULL;
+            *mpi_status |= MPI_Testall(4, requests, &complete, MPI_STATUSES_IGNORE);
+            if (complete) {
+                requests = NULL;
+            }
         }
     }
-    double total_error = 0;
-    for (int k = 0; k < LANES; ++k) total_error += error[k];
-    return total_error;
+
+    /* Riduzione orizzontale delle corsie SIMD, una volta per chiamata. */
+    double scalar_error = 0;
+    for (int k = 0; k < VECTOR_LANES; ++k) {
+        scalar_error += local_error[k];
+    }
+    return scalar_error;
 }
 
-int heat_eqn_solver_1d(double *input, double *err, size_t total) {
-    int rank, ranks, status = -1, mpi_error = 0;
-    if (MPI_Comm_rank(MPI_COMM_WORLD, &rank) || MPI_Comm_size(MPI_COMM_WORLD, &ranks)) return -1;
-    int symmetry = input && err && total >= 8192 && total <= INT_MAX ? 3 : 0;
-    for (size_t j = 0, limit = symmetry ? (total + 1) / 2 + 1 : 0; j < limit; ++j)
-        symmetry &= fabs(input[j]) < 1e-10 / (0x1p-49 * ITER) ? (input[j] == input[total + 1 - j]) | ((input[j] == -input[total + 1 - j]) << 1) : 0;
-    symmetry = symmetry & 1 ? 1 : symmetry & 2 ? -1 : 0;
-    long n = total > INT_MAX ? 0 : symmetry ? (total + (symmetry > 0)) / 2 : total, active = n <= 1024 ? 1 : min(ranks, max(1, n / 512)), base = n > INT_MAX ? 0 : n / active, extra = n % active;
-    long count = rank < active ? base + (rank < extra) : 0, offset = rank < active ? rank * base + min(rank, extra) : 0;
-    int left = rank > 0, right = rank + 1 < active, batch = min(BATCH, base), reflection = symmetry < 0 && total % 2 ? 0 : symmetry * (2 + (int)(total % 2));
-    if (active == 1 || total / active < 2048) batch = min(batch, CACHE);
-    if (active == 1 && count < 2048) batch = ITER;
-    long depth = batch == ITER ? ITER : CACHE, length = count + 2 * BATCH + 8, stride = (reflection && BYTES == 16 ? 5 * TILE / 4 : TILE) + 2 * depth + 8;
-    int bad = !input || !err || !total || total > INT_MAX;
-    double *memory = bad ? NULL : calloc((size_t)length + 2 * stride + ranks + 16, sizeof(double));
-    int failed = bad || !memory, agreed = 0;
-    if (MPI_Allreduce(&failed, &agreed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS || agreed) goto cleanup;
-    double *current = input + offset + 1, *next = memory + BATCH, *scratch = (double *)(((uintptr_t)(memory + length) + 63) & ~(uintptr_t)63);
-    double *scratch2 = scratch + stride, dx = 1.0 / (total + 1), error = 0, initial_error = rank == 0 ? *err : 0;
-    int *counts = (int *)(scratch2 + stride), *offsets = counts + ranks;
-    next[-1] = current[-1];
-    next[count] = current[count];
-    for (int time = 0; count && time < ITER;) {
-        int steps = min(batch - time % batch, ITER - time), chunk = min(depth, steps), remaining = steps - chunk;
-        MPI_Request pending[4] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
-        int waiting = time && time % batch == 0 && active > 1, overlap = waiting && count >= 2048 && count > 2 * chunk;
-        for (int k = 0; waiting && k < 4; ++k) {
-            int side = k % 2, peer = side ? (right ? rank + 1 : MPI_PROC_NULL) : (left ? rank - 1 : MPI_PROC_NULL);
-            if (k < 2) mpi_error |= MPI_Irecv(current + (side ? count : (left ? -steps : 0)), steps, MPI_DOUBLE, peer, 1 - side, MPI_COMM_WORLD, pending + k);
-            else mpi_error |= MPI_Isend(current + (side ? count - steps : 0), steps, MPI_DOUBLE, peer, side, MPI_COMM_WORLD, pending + k);
-        }
-        long lo = -(left ? remaining : 0), hi = count + (right ? remaining : 0);
-        long cuts[6] = {chunk, count - chunk, lo, chunk, overlap ? count - chunk : lo, hi};
-        if (waiting && !overlap) mpi_error |= MPI_Waitall(4, pending, MPI_STATUSES_IGNORE);
-        for (int part = overlap ? 0 : 2; part < 3; ++part) {
-            error += dx * advance_tiles(current, next, scratch, scratch2, cuts[2 * part], cuts[2 * part + 1], count, chunk, left, right, reflection, overlap && part == 0 ? pending : NULL, &mpi_error);
-            if (overlap && part == 0) mpi_error |= MPI_Waitall(4, pending, MPI_STATUSES_IGNORE);
-        }
-        double *swap = current;
-        current = next;
-        next = swap;
-        time += chunk;
+int heat_eqn_solver_1d(double *input, double *error_output, size_t total_points) {
+    int rank;
+    int process_count;
+    int status = -1;
+    int mpi_status = 0;
+    if (MPI_Comm_rank(MPI_COMM_WORLD, &rank) ||
+        MPI_Comm_size(MPI_COMM_WORLD, &process_count)) {
+        return -1;
     }
-    for (int p = 0; p < ranks; ++p) counts[p] = p < active ? base + (p < extra) : 0;
-    for (int p = 0; p < ranks; ++p) offsets[p] = p < active ? 1 + p * base + min(p, extra) : 0;
-    status = mpi_error | MPI_Reduce(&error, err, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    status |= MPI_Gatherv(rank == 0 && current == input + 1 ? MPI_IN_PLACE : current, count, MPI_DOUBLE, input, counts, offsets, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    if (rank == 0) *err = initial_error + (symmetry ? 2 : 1) * *err;
-    for (size_t j = n + 1; rank == 0 && symmetry && j <= total; ++j) input[j] = symmetry * input[total + 1 - j];
+
+    /* Bit 0: simmetria; bit 1: antisimmetria. Confronti esatti, estremi inclusi.
+     * Il controllo si attiva solo per input sufficientemente grandi e di ampiezza limitata.
+     */
+    int symmetry =
+        input && error_output && total_points >= 8192 && total_points <= INT_MAX
+            ? 3
+            : 0;
+    for (size_t point_index = 0, limit = symmetry ? (total_points + 1) / 2 + 1 : 0;
+        point_index < limit; ++point_index) {
+        symmetry &= fabs(input[point_index]) < 1e-10 / (0x1p-49 * ITER)
+            ? (input[point_index] == input[total_points + 1 - point_index]) |
+                ((input[point_index] == -input[total_points + 1 - point_index]) << 1)
+            : 0;
+    }
+
+    /* Codifica finale: +1 simmetria, -1 antisimmetria, 0 dominio completo. */
+    symmetry = symmetry & 1 ? 1 : symmetry & 2 ? -1 : 0;
+
+    /* Ripartizione contigua e bilanciata; gli eventuali processi inattivi hanno zero punti. */
+    long computed_points =
+        total_points > INT_MAX
+            ? 0
+            : symmetry
+                ? (total_points + (symmetry > 0)) / 2
+                : total_points;
+    long active_processes = computed_points <= 1024
+        ? 1
+        : min_long(process_count, max_long(1, computed_points / 512));
+    long base_points =
+        computed_points > INT_MAX ? 0 : computed_points / active_processes;
+    long extra_points = computed_points % active_processes;
+    long local_count =
+        rank < active_processes ? base_points + (rank < extra_points) : 0;
+    long local_offset =
+        rank < active_processes ? rank * base_points + min_long(rank, extra_points) : 0;
+
+    /* reflection_mode: +2/-2 centro pari; +3 centro dispari simmetrico;
+     * 0 nessuna riflessione, oppure centro dispari antisimmetrico fisso a zero.
+     */
+    int has_left_neighbor = rank > 0;
+    int has_right_neighbor = rank + 1 < active_processes;
+    int exchange_interval = min_long(EXCHANGE_INTERVAL, base_points);
+    int reflection_mode =
+        symmetry < 0 && total_points % 2 ? 0 : symmetry * (2 + (int)(total_points % 2));
+
+    /* Mantieni la frequenza degli scambi basata sulla dimensione del dominio originale. */
+    if (active_processes == 1 || total_points / active_processes < 2048) {
+        exchange_interval = min_long(exchange_interval, CACHE_STEPS);
+    }
+    if (active_processes == 1 && local_count < 2048) {
+        exchange_interval = ITER;
+    }
+
+    /* Un'unica allocazione contiene il secondo array, due tile e i metadati di raccolta. */
+    long cache_steps = exchange_interval == ITER ? ITER : CACHE_STEPS;
+    long buffer_length = local_count + 2 * EXCHANGE_INTERVAL + 8;
+    long scratch_stride =
+        (reflection_mode && VECTOR_BYTES == 16 ? 5 * TILE_POINTS / 4 : TILE_POINTS) +
+        2 * cache_steps + 8;
+    int invalid_input =
+        !input || !error_output || !total_points || total_points > INT_MAX;
+    double *memory = invalid_input
+        ? NULL
+        : calloc((size_t)buffer_length + 2 * scratch_stride + process_count + 16,
+              sizeof(double));
+
+    /* Tutti i processi concordano gli errori prima di iniziare gli scambi. */
+    int local_failure = invalid_input || !memory;
+    int any_failure = 0;
+    if (MPI_Allreduce(&local_failure, &any_failure, 1, MPI_INT, MPI_MAX,
+            MPI_COMM_WORLD) != MPI_SUCCESS ||
+        any_failure) {
+        goto cleanup;
+    }
+
+    /* Il primo array e i primi halo sono già disponibili nella copia completa dell'input. */
+    double *current_values = input + local_offset + 1;
+    double *next_values = memory + EXCHANGE_INTERVAL;
+    double *tile_buffer_0 =
+        (double *)(((uintptr_t)(memory + buffer_length) + 63) & ~(uintptr_t)63);
+    double *tile_buffer_1 = tile_buffer_0 + scratch_stride;
+    double dx = 1.0 / (total_points + 1);
+    double local_error = 0;
+    double initial_error = rank == 0 ? *error_output : 0;
+    int *gather_counts = (int *)(tile_buffer_1 + scratch_stride);
+    int *gather_offsets = gather_counts + process_count;
+    next_values[-1] = current_values[-1];
+    next_values[local_count] = current_values[local_count];
+
+    /* Gli scambi sono raggruppati; ogni chunk locale avanza un passo alla volta. */
+    for (int elapsed_steps = 0; local_count && elapsed_steps < ITER;) {
+        int steps = min_long(exchange_interval - elapsed_steps % exchange_interval,
+            ITER - elapsed_steps);
+        int chunk_steps = min_long(cache_steps, steps);
+        int halo_steps = steps - chunk_steps;
+        MPI_Request requests[4] = {
+            MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+
+        /* Durante uno scambio, calcola prima l'interno che non dipende dai dati in arrivo. */
+        int exchange_due = elapsed_steps && elapsed_steps % exchange_interval == 0 &&
+            active_processes > 1;
+        int overlap_communication =
+            exchange_due && local_count >= 2048 && local_count > 2 * chunk_steps;
+
+        /* k=0,1: ricezioni sinistra/destra; k=2,3: invii sinistra/destra. */
+        for (int k = 0; exchange_due && k < 4; ++k) {
+            int side = k % 2;
+            int peer = side ? (has_right_neighbor ? rank + 1 : MPI_PROC_NULL)
+                            : (has_left_neighbor ? rank - 1 : MPI_PROC_NULL);
+            if (k < 2) {
+                mpi_status |= MPI_Irecv(current_values +
+                        (side ? local_count : (has_left_neighbor ? -steps : 0)),
+                    steps, MPI_DOUBLE, peer, 1 - side, MPI_COMM_WORLD, requests + k);
+            } else {
+                mpi_status |=
+                    MPI_Isend(current_values + (side ? local_count - steps : 0), steps,
+                        MPI_DOUBLE, peer, side, MPI_COMM_WORLD, requests + k);
+            }
+        }
+
+        /* Tre intervalli: interno, bordo sinistro, bordo destro.
+         * Senza sovrapposizione si usa soltanto il terzo, esteso a tutto il lavoro.
+         */
+        long range_begin = -(has_left_neighbor ? halo_steps : 0);
+        long range_end = local_count + (has_right_neighbor ? halo_steps : 0);
+        long work_ranges[6] = {chunk_steps, local_count - chunk_steps, range_begin,
+            chunk_steps,
+            overlap_communication ? local_count - chunk_steps : range_begin, range_end};
+        if (exchange_due && !overlap_communication) {
+            mpi_status |= MPI_Waitall(4, requests, MPI_STATUSES_IGNORE);
+        }
+        for (int part = overlap_communication ? 0 : 2; part < 3; ++part) {
+            local_error += dx *
+                advance_tiles(current_values, next_values, tile_buffer_0, tile_buffer_1,
+                    work_ranges[2 * part], work_ranges[2 * part + 1], local_count,
+                    chunk_steps, has_left_neighbor, has_right_neighbor, reflection_mode,
+                    overlap_communication && part == 0 ? requests : NULL, &mpi_status);
+            if (overlap_communication && part == 0) {
+                mpi_status |= MPI_Waitall(4, requests, MPI_STATUSES_IGNORE);
+            }
+        }
+
+        /* Alterna gli array conservando sempre il livello temporale precedente. */
+        double *swap = current_values;
+        current_values = next_values;
+        next_values = swap;
+        elapsed_steps += chunk_steps;
+    }
+
+    /* Raccogli solo i punti posseduti; i processi inattivi partecipano con conteggio zero. */
+    for (int p = 0; p < process_count; ++p) {
+        gather_counts[p] = p < active_processes ? base_points + (p < extra_points) : 0;
+    }
+    for (int p = 0; p < process_count; ++p) {
+        gather_offsets[p] =
+            p < active_processes ? 1 + p * base_points + min_long(p, extra_points) : 0;
+    }
+    status = mpi_status |
+        MPI_Reduce(
+            &local_error, error_output, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    status |= MPI_Gatherv(
+        rank == 0 && current_values == input + 1 ? MPI_IN_PLACE : current_values,
+        local_count, MPI_DOUBLE, input, gather_counts, gather_offsets, MPI_DOUBLE, 0,
+        MPI_COMM_WORLD);
+
+    /* Ripristina l'errore iniziale e il contributo della metà speculare. */
+    if (rank == 0) {
+        *error_output = initial_error + (symmetry ? 2 : 1) * *error_output;
+    }
+
+    /* Solo rank 0 ricostruisce la parte restante dell'array finale. */
+    for (size_t point_index = computed_points + 1;
+        rank == 0 && symmetry && point_index <= total_points; ++point_index) {
+        input[point_index] = symmetry * input[total_points + 1 - point_index];
+    }
 cleanup:
     free(memory);
     return status == MPI_SUCCESS ? 0 : -1;
